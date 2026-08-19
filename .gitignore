@@ -1,0 +1,13 @@
+# Environment variables and secrets
+.env
+*.key
+
+# Personal data
+tasks.json
+
+# Python cache files
+__pycache__/
+*.pyc
+
+# Streamlit config
+.streamlit/secrets.toml
