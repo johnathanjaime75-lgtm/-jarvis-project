@@ -11,3 +11,5 @@ __pycache__/
 
 # Streamlit config
 .streamlit/secrets.toml
+credentials.json
+token.json
