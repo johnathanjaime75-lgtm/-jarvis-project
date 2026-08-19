@@ -1,8 +1,36 @@
+import base64
 import json
+import os
+from email.mime.text import MIMEText
+
 import anthropic
 import streamlit as st
+from google.auth.transport.requests import Request
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 TASKS_FILE = "tasks.json"
+
+# Gmail OAuth setup.
+# CREDENTIALS_FILE identifies *this app* to Google (downloaded from Google Cloud Console).
+# TOKEN_FILE stores *this user's* granted access, created after they approve access once.
+# Both are already in .gitignore, so neither ever gets committed.
+CREDENTIALS_FILE = "credentials.json"
+TOKEN_FILE = "token.json"
+
+# Scopes are the specific permissions we're asking Google for. There is no Gmail
+# scope that allows creating drafts but *cannot* send — gmail.compose grants both
+# draft management and send access at the OAuth level. We rely on our own code
+# below to only ever call drafts().create() and never messages().send() or
+# drafts().send(). If that guarantee matters to you beyond "the code just doesn't
+# call it", it would need enforcing outside this app (e.g. a separate restricted
+# account or a server-side proxy) — the OAuth scope itself can't express it.
+GMAIL_SCOPES = [
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.compose",
+]
 
 SYSTEM_PROMPT = """You are JARVIS, a personal assistant in the tradition of the classic English gentleman's butler.
 
@@ -70,6 +98,127 @@ def complete_task(number):
     return "Completed and removed: " + removed
 
 
+# ---- GMAIL ----
+
+def get_gmail_service():
+    """Return an authenticated Gmail API client, running the OAuth login
+    flow the first time and silently reusing/refreshing the saved token
+    on every call after that."""
+    creds = None
+    if os.path.exists(TOKEN_FILE):
+        creds = Credentials.from_authorized_user_file(TOKEN_FILE, GMAIL_SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            # We have a token but it's expired - use the refresh token to get
+            # a new access token without bothering the user.
+            creds.refresh(Request())
+        else:
+            # No usable token yet. This opens a browser tab, sends the user to
+            # Google's consent screen, and receives the authorization code back
+            # on a temporary local server (that's what port=0 sets up).
+            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, GMAIL_SCOPES)
+            creds = flow.run_local_server(port=0)
+        with open(TOKEN_FILE, "w") as f:
+            f.write(creds.to_json())
+
+    return build("gmail", "v1", credentials=creds)
+
+
+def list_recent_emails(max_results=10):
+    service = get_gmail_service()
+    response = service.users().messages().list(
+        userId="me", maxResults=max_results, labelIds=["INBOX"]
+    ).execute()
+    messages = response.get("messages", [])
+
+    if len(messages) == 0:
+        return "No recent emails."
+
+    result = ""
+    for m in messages:
+        full = service.users().messages().get(
+            userId="me", id=m["id"], format="metadata",
+            metadataHeaders=["From", "Subject"]
+        ).execute()
+        headers = {h["name"]: h["value"] for h in full["payload"]["headers"]}
+        result += "ID: " + m["id"] + "\n"
+        result += "From: " + headers.get("From", "(unknown sender)") + "\n"
+        result += "Subject: " + headers.get("Subject", "(no subject)") + "\n"
+        result += "Snippet: " + full.get("snippet", "") + "\n\n"
+
+    return result
+
+
+def get_email_body(payload):
+    """Walk a message's MIME structure looking for the plain-text part.
+    Gmail messages are often multipart (text + html + attachments), so the
+    body isn't always at the top level."""
+    if payload.get("mimeType") == "text/plain" and "data" in payload.get("body", {}):
+        data = payload["body"]["data"]
+        return base64.urlsafe_b64decode(data).decode("utf-8", errors="replace")
+
+    for part in payload.get("parts", []):
+        text = get_email_body(part)
+        if text:
+            return text
+
+    return ""
+
+
+def read_email(message_id):
+    service = get_gmail_service()
+    try:
+        full = service.users().messages().get(
+            userId="me", id=message_id, format="full"
+        ).execute()
+    except HttpError:
+        return "Couldn't find an email with ID " + message_id + "."
+
+    headers = {h["name"]: h["value"] for h in full["payload"]["headers"]}
+    sender = headers.get("From", "(unknown sender)")
+    subject = headers.get("Subject", "(no subject)")
+    body = get_email_body(full["payload"]) or "(no plain-text body found)"
+
+    return "From: " + sender + "\nSubject: " + subject + "\n\n" + body
+
+
+def create_draft_reply(message_id, body_text):
+    service = get_gmail_service()
+    try:
+        original = service.users().messages().get(
+            userId="me", id=message_id, format="metadata",
+            metadataHeaders=["From", "Subject", "Message-ID"]
+        ).execute()
+    except HttpError:
+        return "Couldn't find an email with ID " + message_id + " to reply to."
+
+    headers = {h["name"]: h["value"] for h in original["payload"]["headers"]}
+    subject = headers.get("Subject", "")
+    if not subject.lower().startswith("re:"):
+        subject = "Re: " + subject
+    original_msg_id = headers.get("Message-ID", "")
+
+    reply = MIMEText(body_text)
+    reply["To"] = headers.get("From", "")
+    reply["Subject"] = subject
+    if original_msg_id:
+        reply["In-Reply-To"] = original_msg_id
+        reply["References"] = original_msg_id
+
+    raw = base64.urlsafe_b64encode(reply.as_bytes()).decode("utf-8")
+
+    # This calls drafts().create(), never drafts().send() or messages().send().
+    # The reply is saved into Gmail's Drafts folder and goes nowhere on its own.
+    draft = service.users().drafts().create(
+        userId="me",
+        body={"message": {"raw": raw, "threadId": original["threadId"]}}
+    ).execute()
+
+    return ("Draft reply saved (draft ID " + draft["id"] + "). "
+            "It has NOT been sent - review it in Gmail and send it yourself when ready.")
+
+
 # ---- TOOL MENU ----
 
 tool_definitions = [
@@ -108,6 +257,51 @@ tool_definitions = [
             },
             "required": ["number"]
         }
+    },
+    {
+        "name": "list_recent_emails",
+        "description": "List the user's most recent inbox emails, showing sender, subject, and a short snippet for each. Use this to find a message before reading it in full or drafting a reply.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "max_results": {
+                    "type": "integer",
+                    "description": "How many recent emails to list. Defaults to 10 if not given."
+                }
+            }
+        }
+    },
+    {
+        "name": "read_email",
+        "description": "Read the full body of one specific email. Use list_recent_emails first to find its message ID.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "message_id": {
+                    "type": "string",
+                    "description": "The Gmail message ID, as shown by list_recent_emails."
+                }
+            },
+            "required": ["message_id"]
+        }
+    },
+    {
+        "name": "create_draft_reply",
+        "description": "Create a draft reply to a specific email. This only saves a draft in Gmail - it never sends anything. The user reviews and sends it themselves.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "message_id": {
+                    "type": "string",
+                    "description": "The Gmail message ID being replied to, as shown by list_recent_emails."
+                },
+                "body": {
+                    "type": "string",
+                    "description": "The plain-text body of the reply."
+                }
+            },
+            "required": ["message_id", "body"]
+        }
     }
 ]
 
@@ -120,6 +314,12 @@ def run_tool(name, tool_input):
         return list_tasks()
     elif name == "complete_task":
         return complete_task(tool_input["number"])
+    elif name == "list_recent_emails":
+        return list_recent_emails(tool_input.get("max_results", 10))
+    elif name == "read_email":
+        return read_email(tool_input["message_id"])
+    elif name == "create_draft_reply":
+        return create_draft_reply(tool_input["message_id"], tool_input["body"])
     return "Unknown tool."
 
 
