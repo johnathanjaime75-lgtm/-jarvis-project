@@ -125,27 +125,48 @@ def get_gmail_service():
     return build("gmail", "v1", credentials=creds)
 
 
-def list_recent_emails(max_results=10):
+@st.cache_data(ttl=60)
+def fetch_recent_emails(max_results):
+    """Return recent inbox emails as plain dicts (id, from, subject, snippet).
+    Cached for 60 seconds so redrawing the sidebar on every Streamlit rerun
+    (which happens on basically every click or chat message) doesn't hit the
+    Gmail API each time. Shared by the list_recent_emails tool and the
+    sidebar email panel so there's one place that talks to Gmail's list API."""
     service = get_gmail_service()
     response = service.users().messages().list(
         userId="me", maxResults=max_results, labelIds=["INBOX"]
     ).execute()
     messages = response.get("messages", [])
 
-    if len(messages) == 0:
-        return "No recent emails."
-
-    result = ""
+    emails = []
     for m in messages:
         full = service.users().messages().get(
             userId="me", id=m["id"], format="metadata",
             metadataHeaders=["From", "Subject"]
         ).execute()
         headers = {h["name"]: h["value"] for h in full["payload"]["headers"]}
-        result += "ID: " + m["id"] + "\n"
-        result += "From: " + headers.get("From", "(unknown sender)") + "\n"
-        result += "Subject: " + headers.get("Subject", "(no subject)") + "\n"
-        result += "Snippet: " + full.get("snippet", "") + "\n\n"
+        emails.append({
+            "id": m["id"],
+            "from": headers.get("From", "(unknown sender)"),
+            "subject": headers.get("Subject", "(no subject)"),
+            "snippet": full.get("snippet", "")
+        })
+
+    return emails
+
+
+def list_recent_emails(max_results=10):
+    emails = fetch_recent_emails(max_results)
+
+    if len(emails) == 0:
+        return "No recent emails."
+
+    result = ""
+    for e in emails:
+        result += "ID: " + e["id"] + "\n"
+        result += "From: " + e["from"] + "\n"
+        result += "Subject: " + e["subject"] + "\n"
+        result += "Snippet: " + e["snippet"] + "\n\n"
 
     return result
 
@@ -348,6 +369,26 @@ with st.sidebar:
             st.write(str(i + 1) + ". " + current_tasks[i])
 
     st.divider()
+    st.header("Recent Emails")
+    if st.button("Refresh emails"):
+        fetch_recent_emails.clear()
+
+    try:
+        recent_emails = fetch_recent_emails(5)
+    except Exception as e:
+        recent_emails = None
+        st.caption("Couldn't load emails: " + str(e))
+
+    if recent_emails is not None:
+        if len(recent_emails) == 0:
+            st.write("Nothing new.")
+        for email in recent_emails:
+            gmail_url = "https://mail.google.com/mail/u/0/#all/" + email["id"]
+            st.markdown("**" + email["subject"] + "**")
+            st.caption(email["from"])
+            st.link_button("Open in Gmail ↗", gmail_url, use_container_width=True)
+            st.divider()
+
     if st.button("Reset conversation"):
         st.session_state.conversation = []
         st.session_state.display = []
