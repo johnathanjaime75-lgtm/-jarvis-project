@@ -307,20 +307,29 @@ tool_definitions = [
 
 
 def run_tool(name, tool_input):
-    """Look up which real function to call for a given tool name."""
-    if name == "add_task":
-        return add_task(tool_input["description"])
-    elif name == "list_tasks":
-        return list_tasks()
-    elif name == "complete_task":
-        return complete_task(tool_input["number"])
-    elif name == "list_recent_emails":
-        return list_recent_emails(tool_input.get("max_results", 10))
-    elif name == "read_email":
-        return read_email(tool_input["message_id"])
-    elif name == "create_draft_reply":
-        return create_draft_reply(tool_input["message_id"], tool_input["body"])
-    return "Unknown tool."
+    """Look up which real function to call for a given tool name.
+    Every branch is wrapped so a failure (a Gmail API error, a network
+    blip, whatever) turns into a tool_result string instead of an
+    uncaught exception - if it escaped here, Claude's message history
+    would end up with a tool_use block with no matching tool_result,
+    which the API rejects on every future call until the conversation
+    is reset."""
+    try:
+        if name == "add_task":
+            return add_task(tool_input["description"])
+        elif name == "list_tasks":
+            return list_tasks()
+        elif name == "complete_task":
+            return complete_task(tool_input["number"])
+        elif name == "list_recent_emails":
+            return list_recent_emails(tool_input.get("max_results", 10))
+        elif name == "read_email":
+            return read_email(tool_input["message_id"])
+        elif name == "create_draft_reply":
+            return create_draft_reply(tool_input["message_id"], tool_input["body"])
+        return "Unknown tool."
+    except Exception as e:
+        return "Tool '" + name + "' failed: " + str(e)
 
 
 # ---- THE INTERFACE ----
@@ -337,6 +346,12 @@ with st.sidebar:
     else:
         for i in range(len(current_tasks)):
             st.write(str(i + 1) + ". " + current_tasks[i])
+
+    st.divider()
+    if st.button("Reset conversation"):
+        st.session_state.conversation = []
+        st.session_state.display = []
+        st.rerun()
 
 # Set up our persistent memory (only runs the very first time)
 if "conversation" not in st.session_state:
