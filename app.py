@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+from datetime import datetime, timezone
 from email.mime.text import MIMEText
 
 import anthropic
@@ -13,23 +14,28 @@ from googleapiclient.errors import HttpError
 
 TASKS_FILE = "tasks.json"
 
-# Gmail OAuth setup.
+# Google OAuth setup, shared by Gmail and Calendar.
 # CREDENTIALS_FILE identifies *this app* to Google (downloaded from Google Cloud Console).
 # TOKEN_FILE stores *this user's* granted access, created after they approve access once.
 # Both are already in .gitignore, so neither ever gets committed.
 CREDENTIALS_FILE = "credentials.json"
 TOKEN_FILE = "token.json"
 
-# Scopes are the specific permissions we're asking Google for. There is no Gmail
-# scope that allows creating drafts but *cannot* send — gmail.compose grants both
-# draft management and send access at the OAuth level. We rely on our own code
-# below to only ever call drafts().create() and never messages().send() or
-# drafts().send(). If that guarantee matters to you beyond "the code just doesn't
-# call it", it would need enforcing outside this app (e.g. a separate restricted
-# account or a server-side proxy) — the OAuth scope itself can't express it.
-GMAIL_SCOPES = [
+# Scopes are the specific permissions we're asking Google for, across every
+# Google API this app touches - one consent screen covers all of them since
+# they share one token file. There is no Gmail scope that allows creating
+# drafts but *cannot* send — gmail.compose grants both draft management and
+# send access at the OAuth level. We rely on our own code below to only ever
+# call drafts().create() and never messages().send() or drafts().send(). If
+# that guarantee matters to you beyond "the code just doesn't call it", it
+# would need enforcing outside this app (e.g. a separate restricted account
+# or a server-side proxy) — the OAuth scope itself can't express it.
+# calendar.readonly, by contrast, genuinely can't create/modify/delete
+# anything - it's read-only at the scope level.
+GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
     "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/calendar.readonly",
 ]
 
 SYSTEM_PROMPT = """You are JARVIS, a personal assistant in the tradition of the classic English gentleman's butler.
@@ -98,15 +104,17 @@ def complete_task(number):
     return "Completed and removed: " + removed
 
 
-# ---- GMAIL ----
+# ---- GOOGLE AUTH (shared by Gmail and Calendar) ----
 
-def get_gmail_service():
-    """Return an authenticated Gmail API client, running the OAuth login
-    flow the first time and silently reusing/refreshing the saved token
-    on every call after that."""
+def get_google_credentials():
+    """Return valid Google OAuth credentials, running the login flow the
+    first time and silently reusing/refreshing the saved token on every
+    call after that. Gmail and Calendar share this one token file, so
+    the user only sees Google's consent screen once, listing every
+    permission in GOOGLE_SCOPES together."""
     creds = None
     if os.path.exists(TOKEN_FILE):
-        creds = Credentials.from_authorized_user_file(TOKEN_FILE, GMAIL_SCOPES)
+        creds = Credentials.from_authorized_user_file(TOKEN_FILE, GOOGLE_SCOPES)
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
@@ -117,12 +125,18 @@ def get_gmail_service():
             # No usable token yet. This opens a browser tab, sends the user to
             # Google's consent screen, and receives the authorization code back
             # on a temporary local server (that's what port=0 sets up).
-            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, GMAIL_SCOPES)
+            flow = InstalledAppFlow.from_client_secrets_file(CREDENTIALS_FILE, GOOGLE_SCOPES)
             creds = flow.run_local_server(port=0)
         with open(TOKEN_FILE, "w") as f:
             f.write(creds.to_json())
 
-    return build("gmail", "v1", credentials=creds)
+    return creds
+
+
+# ---- GMAIL ----
+
+def get_gmail_service():
+    return build("gmail", "v1", credentials=get_google_credentials())
 
 
 @st.cache_data(ttl=60)
@@ -238,6 +252,50 @@ def create_draft_reply(message_id, body_text):
 
     return ("Draft reply saved (draft ID " + draft["id"] + "). "
             "It has NOT been sent - review it in Gmail and send it yourself when ready.")
+
+
+# ---- CALENDAR ----
+
+def get_calendar_service():
+    return build("calendar", "v3", credentials=get_google_credentials())
+
+
+def format_event_time(when):
+    """Google gives all-day events a plain date ("2026-08-21") and timed
+    events a full datetime ("2026-08-21T15:00:00-07:00") - tell them apart
+    by length rather than needing two different API fields."""
+    if len(when) == 10:
+        return datetime.strptime(when, "%Y-%m-%d").strftime("%b %d (all day)")
+    return datetime.fromisoformat(when).strftime("%b %d, %I:%M %p")
+
+
+@st.cache_data(ttl=60)
+def fetch_upcoming_events(max_results):
+    """Return upcoming calendar events as plain dicts (summary, when, link).
+    Cached for the same reason fetch_recent_emails is - the sidebar redraws
+    on every Streamlit rerun."""
+    service = get_calendar_service()
+    now = datetime.now(timezone.utc).isoformat()
+    response = service.events().list(
+        calendarId="primary",
+        timeMin=now,
+        maxResults=max_results,
+        singleEvents=True,
+        orderBy="startTime"
+    ).execute()
+    items = response.get("items", [])
+
+    events = []
+    for item in items:
+        start = item.get("start", {})
+        when = start.get("dateTime", start.get("date", ""))
+        events.append({
+            "summary": item.get("summary", "(no title)"),
+            "when": when,
+            "link": item.get("htmlLink", "https://calendar.google.com/calendar/")
+        })
+
+    return events
 
 
 # ---- TOOL MENU ----
@@ -387,6 +445,28 @@ with st.sidebar:
             st.markdown("**" + email["subject"] + "**")
             st.caption(email["from"])
             st.link_button("Open in Gmail ↗", gmail_url, use_container_width=True)
+            st.divider()
+
+    if recent_emails is None or len(recent_emails) == 0:
+        st.divider()
+
+    st.header("Calendar")
+    if st.button("Refresh calendar"):
+        fetch_upcoming_events.clear()
+
+    try:
+        upcoming_events = fetch_upcoming_events(5)
+    except Exception as e:
+        upcoming_events = None
+        st.caption("Couldn't load calendar: " + str(e))
+
+    if upcoming_events is not None:
+        if len(upcoming_events) == 0:
+            st.write("Nothing upcoming.")
+        for event in upcoming_events:
+            st.markdown("**" + event["summary"] + "**")
+            st.caption(format_event_time(event["when"]))
+            st.link_button("Open in Calendar ↗", event["link"], use_container_width=True)
             st.divider()
 
     if st.button("Reset conversation"):
